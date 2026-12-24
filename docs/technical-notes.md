@@ -471,8 +471,18 @@ EIO for `capacity` and reports a fixed 100.
   test-mode override (`dumpsys battery set level 100` prints `UPDATES STOPPED -- use 'reset' to
   restart'`). With this kernel the init.rc `batfix` service is unnecessary.
 - Verified on both Memor 10 units (REDACTED and REDACTED): cold battery-only boot works after flashing
-  boot_kpat2.bin. Unit1's adb grant is per-boot (dialog must be re-approved after every flash/reboot);
+  boot_kpat2.bin (later also on two more units, REDACTED and REDACTED). Unit1's adb grant is per-boot (dialog must be re-approved after every flash/reboot);
   adb `unauthorized` is not a sign the flash failed — test the patch by cold-booting on battery alone.
+- No battery voltage reaches userspace even after the patch: `/sys/class/power_supply/battery/`
+  then gives `capacity=100`, `status=Charging`, `present=1`, `current_now=0`, while `batt_vol` /
+  `charge_now` / `charge_full` stay EIO and `dumpsys battery` shows `voltage: 0`, `temperature: 0`;
+  there is no `voltage_now` node at all. An OCV-based % estimate therefore also needs kernel code:
+  the Image carries the MTK auxadc driver (`[auxadc]:len:%d,chn[%d]=%d mv`,
+  `IMM_auxadc_GetOneChannelValue_Cali`, `auxadc_cali`, `/proc/mt-auxadc`), so a second patch would
+  read the auxadc battery channel inside the same CAPACITY branch and map mV -> % (rough table:
+  4.20=100, 4.05=85, 3.95=70, 3.85=55, 3.75=42, 3.65=28, 3.55=15, 3.45=5, 3.40=0; ±10-20 %,
+  load sag on a running phone). Shell cannot read /proc (SELinux denials), so this can only be
+  verified from the kernel side.
 - Wrong inference that cost a prior session: a control image (Image re-gzipped, content UNCHANGED)
   looped too, and the X.509 cert blob appended after the ramdisk (ASN.1, ~5 KB, "Android" certs,
   INTEGER offset field, no AVBf magic) was blamed. In fact the control had dropped the DTB. The
@@ -480,3 +490,28 @@ EIO for `capacity` and reports a fixed 100.
   ramdisk-only rebuilds moved it (0xa45800 → 0xa44800) and still booted. So: kernel-region edits
   boot fine; if one fails, check the DTB is still inside kernel_size before theorising about LK
   verification.
+
+§6d OCV capacity estimate from PMIC VBAT (no gauge at all) — verified on hardware
+- `battery_get_property` CAPACITY branch can call the PMIC ADC instead of returning 100.
+  Symbols (kernel.elf, base 0xffffff8008080000): `battery_get_property` 0xffffff800895dc14,
+  `pmic_get_battery_voltage` 0xffffff800858fcb4 (`-> pmic_get_auxadc_value` 0xffffff8008583288
+  `-> mt6356_get_auxadc_value` 0xffffff80085773f8, returns mV; channel chosen internally:
+  0xa with power-path, else 0), `battery_get_bat_voltage` 0xffffff800850cf64 wraps it.
+  No battery-sysfs attr exposes voltage (all gauge-backed attrs EIO, dumpsys voltage 0) —
+  it must be computed in the kernel.
+- Code cave used: 3 KB of zeros at 0xffffff8008cf8440 (after `__lock_text_end`,
+  0xffffff8008cf843c..__enable_mmu 0xffffff8008cf9000 — inside .text, executable, raw offset
+  0xc78440 = VA-base). Helper = bl pmic_get_battery_voltage + chain of
+  `mov w1,#pct; mov w2,#mV; cmp w0,w2; b.lt done` (+ default 100; w0<2500 -> 50 error fallback
+  so a failed ADC read can never report 0 and trigger a shutdown). 284 bytes.
+  Site patch (0xffffff800895dd2c, 24 B): `bl cave; str w0,[x19]; mov w0,wzr; b epilogue; nop; nop`.
+  Build: scratch/build_ocv2.py (keystone line-by-line — keystone fails on multi-instruction
+  strings with high addr; AArch64 cmp imm > 4095 (e.g. #4100) not encodable -> use mov w2,#imm + cmp w0,w2).
+- Verified: capacity 71 at ~3.93 V under load (rest 4.14 V), dumpsys battery level follows
+  (cached/stale by a few %). boot image: ~/memor10_backup/boot_ocv.bin
+  sha256 5a9942a90528b6f2ceb24d5bb2bdecd71b502b489b846e909573df205ab5e6ca
+  (boot_kpat2 = constant 100).
+- Charging note: capacity value is NOT the charging gate; kernel `doAuth` SHA-1 against the
+  bq27542 (`fg_27542_driver_probe doAuth Auth failed` / `[BATTERY] bat_auth fail %d`) is what
+  the MTK charger stack checks — needs its own bypass patch. Charger HW is mt6370
+  (`mt6370_get_adc` chan 1 = VBUS mV); battery temp comes from thermistor ADC (BattVoltToTemp).

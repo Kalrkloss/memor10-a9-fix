@@ -81,9 +81,39 @@ python mtk.py w boot boot_kpat2.bin
 A battery **cell must be connected** (see below). After flashing, verify:
 
 ```
-adb shell cat /sys/class/power_supply/battery/capacity   # -> 100
-adb shell dumpsys battery                                 # level: 100, no "UPDATES STOPPED"
+adb shell cat /sys/class/power_supply/battery/capacity   # -> 100 (boot_kpat2) or voltage-based (boot_ocv)
+adb shell dumpsys battery                                 # level follows, no "UPDATES STOPPED"
 ```
+
+### Optional: real battery percentage from PMIC voltage (`boot_ocv.bin`)
+
+`boot_kpat2.bin` reports a constant 100 %. If you want an actual (estimated)
+percentage without the gauge, `boot_ocv.bin` replaces that constant with a
+PMIC-voltage → OCV-table lookup:
+
+* the capacity branch (same site, 0xffffff800895dd2c) now does
+  `bl helper ; str w0,[x19] ; mov w0,wzr ; b epilogue`,
+* `helper` lives in 284 bytes of zero padding inside `.text` at
+  `0xffffff8008cf8440` (after `__lock_text_end`) and calls
+  `pmic_get_battery_voltage()` → `mt6356_get_auxadc_value()` (PMIC VBAT, mV —
+  the same source LK uses), then maps mV → %:
+
+  | VBAT (mV) | <3450 | 3500 | 3550 | 3600 | 3650 | 3700 | 3750 | 3800 | 3850 | 3900 | 3950 | 4000 | 4050 | 4100 | 4150 | ≥4150 |
+  |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+  | % | 0 | 5 | 10 | 17 | 25 | 33 | 40 | 47 | 55 | 63 | 71 | 78 | 85 | 90 | 95 | 100 |
+
+  (ADC read failure / <2500 mV → 50 % fallback, so a failed read can never
+  report 0 and trigger a shutdown.)
+
+Verified on hardware: `capacity` 71 % at ~3.93 V under load (4.14 V at rest),
+`dumpsys battery` level follows (a few % of cache lag). This is an estimate
+only — load sag and the flat Li-ion plateau make it ±10–20 %, and note there is
+still **no** voltage attribute in sysfs (`batt_vol` is gauge-backed, EIO) —
+the calc is done in the kernel. Rebuild with `tools/build_ocv.py`.
+
+This does **not** enable charging: the charger stack checks the gauge SHA-1
+`doAuth` result (`fg_27542_driver_probe doAuth Auth failed` /
+`[BATTERY] bat_auth fail`), a separate gate.
 
 ### What still needs a battery
 
@@ -95,8 +125,9 @@ wo battery`) and LK (`[BATTERY] No battry plug-in. Power Off.`,
 
 Notes / caveats:
 
-* the battery level will always read 100 % and charging stays blocked by the
-  gauge auth path — treat state of charge as unknown.
+* battery level: constant 100 % with `boot_kpat2.bin`; with `boot_ocv.bin` it is
+  a voltage-based estimate (rough). Charging stays blocked by the gauge auth
+  path.
 * the unit shows the unlocked-bootloader warning at boot.
 * you do this at your own risk — keep full dumps before flashing.
 
@@ -135,7 +166,9 @@ analysed, plus the mtkclient/BROM quirks).
 README.md                  this file
 LICENSE                    MIT
 boot_kpat2.bin             patched A9 boot image (kernel capacity -> 100)
+boot_ocv.bin               variant: capacity from PMIC VBAT via OCV table
 tools/kernel_patch_build.py  rebuild boot_kpat2.bin from an unpatched A9 boot.img
+tools/build_ocv.py         rebuild boot_ocv.bin (helper in .text cave; keystone)
 tools/batinfo.py           print Android boot.img header/layout
 tools/kdis.py              annotate AArch64 kernel disassembly (capstone)
 tools/lk_string_xrefs.py   find string xrefs in raw LK (Thumb-2)
