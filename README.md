@@ -1,0 +1,148 @@
+# Datalogic Memor 10 (MT6763) — boot fix for a dead/missing fuel gauge
+
+Kernel patch + boot image + notes for running a **Datalogic Memor 10** (`dl35eu`,
+MediaTek MT6763, Android 9 build `2.06.08.20201105`, kernel 4.4.146) **without the
+original battery pack / bq27542 fuel gauge** (e.g. on a plain cell), and for
+cross-flashing the Android 10 / AVB20 units back to the Android 9 firmware set.
+
+Status: verified on four units (all four now boot Android on battery alone with
+just a ~3.7–4.0 V cell — no gauge pack, no NTC resistor).
+
+---
+
+## The problem
+
+The bq27542 fuel gauge sits inside the removable battery pack (i2c-2 @ 0x55).
+Without a healthy pack the gauge disappears from the bus, so the kernel's
+battery supply attributes fail to read (EIO). In particular
+`/sys/class/power_supply/battery/capacity` returns nothing, the framework sees
+**0 %**, and the unit powers off right after the boot logo:
+
+* with USB attached: Android's `BatteryService` sees level 0 / not charging and
+  shuts the system down,
+* cold boot on battery alone: the kernel's own battery/low-battery shutdown
+  path powers off ~30–40 s into the boot.
+
+(`init`-level workarounds like calling `dumpsys battery set level 100` from an
+`init.rc` service only work while USB is plugged; they lose the race on a
+battery-only boot.)
+
+## The fix
+
+One function in the kernel: `battery_get_property()` — the `CAPACITY`
+(`POWER_SUPPLY_PROP_CAPACITY`, enum/attr index 42) case is replaced so it always
+stores **100** and returns 0:
+
+```
+VA 0xffffff800895dd2c   (kernel base 0xffffff8008080000, image offset 0x8ddd2c)
+original:  81 a2 01 91  80 05 80 52  b0 bd ee 97  89 6a 40 b9  e8 03 00 2a  92 00 00 14
+patched:   89 0c 80 52  69 02 00 b9  e0 03 1f 2a  a3 00 00 14  1f 20 03 d5  1f 20 03 d5
+           mov w9,#0x64 ; str w9,[x19] ; mov w0,wzr ; b 0xffffff800895dfc4 ; nop ; nop
+```
+
+The resulting boot image is **`boot_kpat2.bin`** in this repo
+(sha256 `2bf18614b04d0efdab0806174616d3703dd5c8ea01073df41037d22c5cbe0430`,
+32 MB; stock A9 ramdisk, no other changes).
+
+### boot.img layout trap (important!)
+
+The "kernel" region of this boot image is **gzip(ARM64 Image) + a raw DTB
+appended inside `kernel_size`**:
+
+```
+kernel_size = len(gzip stream) + len(dtb)      (e.g. 9,236,215 = 9,130,734 + 105,481)
+```
+
+If you decompress the Image, patch it and re-gzip only the Image (dropping the
+DTB), LK loads a kernel with no device tree and the unit silently boot-loops —
+this looks exactly like a signature/verification rejection. Keep the DTB
+(`zlib.decompressobj(...).unused_data`, starts `d0 0d fe ed`).
+
+`tools/kernel_patch_build.py <orig_boot.bin> <out_boot.bin>` does the whole
+procedure (decode gzip, verify the patch site, patch, re-gzip, re-append DTB,
+rebuild header/ramdisk/signature tail). It needs an unpatched A9 `boot.img`
+from any Memor 10 dump.
+
+### Flashing
+
+Prerequisites: an unlocked device (`seccfg` `lock_state = 3`; unlock with
+mtkclient `da seccfg unlock` through a BROM window) — or do it via mtkclient
+directly.
+
+```
+# from fastboot (adb reboot bootloader):
+fastboot flash boot boot_kpat2.bin
+fastboot reboot
+
+# or with mtkclient (BROM/EDL, no fastboot needed):
+python mtk.py w boot boot_kpat2.bin
+```
+
+A battery **cell must be connected** (see below). After flashing, verify:
+
+```
+adb shell cat /sys/class/power_supply/battery/capacity   # -> 100
+adb shell dumpsys battery                                 # level: 100, no "UPDATES STOPPED"
+```
+
+### What still needs a battery
+
+`VBUS`-only boot (no cell connected) is impossible by design: the preloader
+(`battery doesn't exist` / `Wait for battery inserted...` / `[PMIC]disable usbdl
+wo battery`) and LK (`[BATTERY] No battry plug-in. Power Off.`,
+`battery voltage(%dmV) <= CLV`) both gate on battery presence. With **any cell
+(~3.7–4.0 V) connected** it boots fine — the NTC/resistor is not needed.
+
+Notes / caveats:
+
+* the battery level will always read 100 % and charging stays blocked by the
+  gauge auth path — treat state of charge as unknown.
+* the unit shows the unlocked-bootloader warning at boot.
+* you do this at your own risk — keep full dumps before flashing.
+
+## Cross-flashing Android 10 / AVB20 units down to the Android 9 set
+
+Newer Memor 10 units ship Android 10 (`3.01.05.20220217`, AVB20 `vbmeta`).
+They have a different LK/tee/boot and (locked) a different preloader. They can
+be brought to the same A9 state (this is what was done to the later units):
+
+1. Get a BROM window via mtkclient (`mtk.py printgpt` retry loop works; a unit
+   parks in a stale `0e8d:0003` between sessions — power-cycle it).
+2. Dump everything before touching the unit:
+   `mtk.py multi "r preloader preloader_boot1.bin --parttype boot1;rl --skip userdata parts"`
+3. `mtk.py da seccfg unlock`
+4. Write the 16-partition A9 payload set from an A9 donor unit
+   (`boot.bin` = `boot_kpat2.bin`, `lk`, `lk2`, `tee1`, `tee2`, `gz1`, `gz2`,
+   `md1img`, `md1dsp`, `spmfw`, `sspm_1`, `sspm_2`, `odmdtbo`, `recovery`,
+   `system`, `vendor`):
+   `mtk.py multi "wl <payload dir>;e userdata;e cache;e metadata"`
+   (The payload is ~4.5 GB because of `system`/`vendor`, so it is not in this
+   repo — extract those partitions from a dump of an A9 unit.)
+5. **Write the A9 preloader to `boot1`** — the preloader is not a GPT partition;
+   without this the unit keeps its old preloader paired with the new LK and
+   never boots:
+   `mtk.py w preloader <A9 preloader_boot1.bin> --parttype boot1`
+6. Power-cycle. First boot may stop at the charging-mode USB ID `0e8d:20ff`
+   — press Power briefly. The "device unlocked" warning then Android 9 setup.
+
+`docs/technical-notes.md` has the detailed reverse-engineering notes (how the
+boot chain, seccfg, LK battery strings and the kernel capacity path were
+analysed, plus the mtkclient/BROM quirks).
+
+## Repo contents
+
+```
+README.md                  this file
+LICENSE                    MIT
+boot_kpat2.bin             patched A9 boot image (kernel capacity -> 100)
+tools/kernel_patch_build.py  rebuild boot_kpat2.bin from an unpatched A9 boot.img
+tools/batinfo.py           print Android boot.img header/layout
+tools/kdis.py              annotate AArch64 kernel disassembly (capstone)
+tools/lk_string_xrefs.py   find string xrefs in raw LK (Thumb-2)
+tools/fdt_dump.py          inspect DTB
+docs/technical-notes.md    full technical/RE notes
+```
+
+## License
+
+MIT — see [LICENSE](LICENSE).
