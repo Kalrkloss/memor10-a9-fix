@@ -108,12 +108,47 @@ PMIC-voltage → OCV-table lookup:
 Verified on hardware: `capacity` 71 % at ~3.93 V under load (4.14 V at rest),
 `dumpsys battery` level follows (a few % of cache lag). This is an estimate
 only — load sag and the flat Li-ion plateau make it ±10–20 %, and note there is
-still **no** voltage attribute in sysfs (`batt_vol` is gauge-backed, EIO) —
-the calc is done in the kernel. Rebuild with `tools/build_ocv.py`.
+still **no** voltage attribute in sysfs with `boot_kpat2.bin` (`batt_vol` is
+gauge-backed, EIO) — the calc is done in the kernel. Rebuild with
+`tools/build_ocv.py`.
 
 This does **not** enable charging: the charger stack checks the gauge SHA-1
 `doAuth` result (`fg_27542_driver_probe doAuth Auth failed` /
 `[BATTERY] bat_auth fail`), a separate gate.
+
+### Battery voltage in Android + status bar (`boot_volt.bin` + VoltBar app)
+
+`boot_volt.bin` (built on top of `boot_ocv.bin`) additionally makes the
+`batt_vol` property (jump-table idx 68; originally bq27542 command 8 → EIO)
+return `pmic_get_battery_voltage() * 1000` µV from a second helper in the same
+`.text` cave. After flashing:
+
+```
+adb shell cat /sys/class/power_supply/battery/batt_vol   # -> 3913000 (µV)
+adb shell dumpsys battery | grep voltage                  # -> voltage: 3936
+```
+
+so `BatteryManager.EXTRA_VOLTAGE` / `ACTION_BATTERY_CHANGED` give apps the real
+voltage (the health HAL is
+`/vendor/bin/hw/android.hardware.health@2.0-service.override`, which reads
+`/sys/class/power_supply/battery/{capacity,voltage_now,batt_vol,batt_temp}`).
+
+`voltbar/` is a tiny (~12 KB) overlay app that shows the voltage in the status
+bar (just left of the WiFi/battery icons), e.g. `3.95V 71%`:
+
+* foreground service + `TextView` via `WindowManager` `TYPE_APPLICATION_OVERLAY`
+  (`FLAG_NOT_FOCUSABLE|NOT_TOUCHABLE|LAYOUT_IN_SCREEN|LAYOUT_NO_LIMITS`,
+  `gravity TOP|END`, `x=200 y=14` on this 720p panel),
+* listens to `ACTION_BATTERY_CHANGED` (`voltage` extra), `BOOT_COMPLETED`
+  receiver starts it with `startForegroundService`,
+* install/grant:
+  ```
+  adb install -r voltbar/voltbar.apk
+  adb shell appops set org.kalrkloss.voltbar SYSTEM_ALERT_WINDOW allow
+  adb shell am start -n org.kalrkloss.voltbar/.MainActivity
+  ```
+  (after that it starts by itself on every boot; the enabled overlay permission
+  persists).
 
 ### What still needs a battery
 
@@ -167,8 +202,11 @@ README.md                  this file
 LICENSE                    MIT
 boot_kpat2.bin             patched A9 boot image (kernel capacity -> 100)
 boot_ocv.bin               variant: capacity from PMIC VBAT via OCV table
+boot_volt.bin              variant: boot_ocv + batt_vol (real voltage, uV) for Android
 tools/kernel_patch_build.py  rebuild boot_kpat2.bin from an unpatched A9 boot.img
 tools/build_ocv.py         rebuild boot_ocv.bin (helper in .text cave; keystone)
+tools/build_volt.py        rebuild boot_volt.bin (adds batt_vol handler patch)
+voltbar/                   overlay app showing voltage in the status bar (src + build.sh + apk)
 tools/batinfo.py           print Android boot.img header/layout
 tools/kdis.py              annotate AArch64 kernel disassembly (capstone)
 tools/lk_string_xrefs.py   find string xrefs in raw LK (Thumb-2)

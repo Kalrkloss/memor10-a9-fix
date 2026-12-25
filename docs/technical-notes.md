@@ -515,3 +515,35 @@ EIO for `capacity` and reports a fixed 100.
   bq27542 (`fg_27542_driver_probe doAuth Auth failed` / `[BATTERY] bat_auth fail %d`) is what
   the MTK charger stack checks — needs its own bypass patch. Charger HW is mt6370
   (`mt6370_get_adc` chan 1 = VBUS mV); battery temp comes from thermistor ADC (BattVoltToTemp).
+
+§6e Expose voltage to Android + status-bar display (boot_volt.bin, VoltBar app) — verified
+- battery_get_property jump table: base 0xffffff8008df5760, entry i = *(base + i*8), i checked
+  <= 0x60 (cmp w1,#0x60 at 0xdc34); handlers rely on x19 = out ptr (mov x19,x2 at 0xdc2c) and
+  finish with `b 0xffffff800895dfc4` (epilogue).
+- idx 68 (0x44) = "batt_vol" attr (attr struct at 0x9832fd0 = name_ptr, 0, show=power_supply_show_property,
+  store; array base 0x9832750, stride 0x20). Original handler 0xffffff800895ddb8 (28 B):
+  bq27542_set_commands(8, x20+0x6c) -> ldr w9,[x20,#0x6c] -> *1000 -> store; returns -EIO when gauge absent.
+  Patched (boot_volt.bin): `bl cave2; str w0,[x19]; mov w0,wzr; b epilogue; nop*3`; cave2 at 0xffffff8008cf8640
+  (48 B: bl pmic_get_battery_voltage; if w0<2500 -> 0; else w0*1000) => batt_vol = uV.
+- Android side: health HAL is /vendor/bin/hw/android.hardware.health@2.0-service.override (extract from
+  vendor.bin via debugfs, adb pull is SELinux-denied); its strings show it reads
+  /sys/class/power_supply/<type>/{capacity,voltage_now,batt_vol,batt_temp}. After the patch:
+  `adb shell dumpsys battery` shows voltage: 3936 (mV) and BatteryManager.EXTRA_VOLTAGE works.
+  boot_volt.bin sha256 ab7ff3628555c0ac74fbbed3d5e2d04f9012bb77e093731fd04621520ed534fa
+  (built from boot_ocv.bin; script scratch/build_volt.py).
+- Status bar: no sysfs voltage for apps, no SystemUI edits (verity enforcing, /system ro, signed apk) —
+  used a tiny overlay app (~/voltbar, org.kalrkloss.voltbar, ~12 KB): foreground service + TextView
+  via WindowManager TYPE_APPLICATION_OVERLAY, flags NOT_FOCUSABLE|NOT_TOUCHABLE|LAYOUT_IN_SCREEN|
+  LAYOUT_NO_LIMITS, gravity TOP|END, x=200 y=14 (status bar is 720p; right icons start ~x=525),
+  text "%d.%02dV" from ACTION_BATTERY_CHANGED extra voltage; BOOT_COMPLETED receiver calls
+  startForegroundService (plain startService from shell/background is blocked on Android 9;
+  BOOT_COMPLETED delivery happens ~30 s after boot — check logcat -b events am_proc_start
+  before concluding it failed). Grant overlay with `appops set <pkg> SYSTEM_ALERT_WINDOW allow`.
+- Build toolchain without root (host had only JRE): `apt-get download openjdk-11-jdk-headless`
+  + dpkg -x (javac needs LD_LIBRARY_PATH=/usr/lib/jvm/java-11-openjdk-amd64/lib/jli:.../lib);
+  sdkmanager (cmdline-tools zip) needs Java 17 -> apt-get download openjdk-17-jre-headless, dpkg -x,
+  replace symlinked conf/ with etc/java-17-openjdk files; then platforms;android-28 + build-tools;28.0.3.
+  javac -bootclasspath android.jar -> d8 --min-api 26 -> aapt2 link -> zip classes.dex -> zipalign ->
+  apksigner sign --key key.pk8 --cert cert.der (openssl req -x509 + pkcs8 -topk8 -nocrypt; keytool
+  not in headless JDK). APK v2 scheme accepted.
+- Artifacts: ~/voltbar/ (src, build.sh, voltbar.apk), copy in ~/memor10_backup/voltbar/.
