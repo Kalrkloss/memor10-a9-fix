@@ -547,3 +547,159 @@ EIO for `capacity` and reports a fixed 100.
   apksigner sign --key key.pk8 --cert cert.der (openssl req -x509 + pkcs8 -topk8 -nocrypt; keytool
   not in headless JDK). APK v2 scheme accepted.
 - Artifacts: ~/voltbar/ (src, build.sh, voltbar.apk), copy in ~/memor10_backup/voltbar/.
+
+## 6d. boot_batt2: spoofing the nine remaining dead battery attributes
+
+After boot_volt.bin, these `/sys/class/power_supply/battery/` attributes still
+fail with EIO (their handlers call the missing gauge): `state_of_health`,
+`charge_full_design`, `charge_full`, `charge_now`, `time_to_empty_now`,
+`total_discharge`, `energy_full_design`, `production_data_year`,
+`production_data_weeks` (power_supply attr indexes 95, 22, 24, 26, 54, 96, 36,
+84, 85; the attr struct array is at 0x9832750 stride 0x20, name_ptr + show =
+power_supply_show_property at 0xffffff800895c3c4; it computes index =
+(attr_struct - array) >> 5 and calls wrapper 0xffffff800895b344 →
+`desc->get_property`, the "battery" desc at 0x9833570: name "battery", type 1,
+props 0x9833490, n=0x30, get_property = 0xffffff800895dc14 =
+battery_get_property).
+
+battery_get_property (0xffffff800895dc14): range check `cmp w1,#0x60`, then
+dispatch through the jump table at 0xffffff8008df5760 (its only code reference
+is 0xffffff800895dc50: adrp+add+ldr x9,[x10,x9,lsl#3]+br x9); each attribute
+has a small handler body (12–36 B) that ends in `b 0xffffff800895dfc4`
+(epilogue), x19 = value pointer (mov x19, x2 at 0xdc2c).
+
+**Tried first, NO effect:** rewrite the 9 entries of the dispatch table to point
+at new caves (64-bit pointers; the rebuilt boot image was flashed and its
+readback sha256 matched the built file, so the image really ran) — the sysfs
+attributes did not change. Do not patch the table; patch the handler bodies.
+
+**Working (boot_batt2.bin):** overwrite the FIRST instruction of each handler
+body with `b <cave>` (keystone), leave the rest of the slot alone:
+
+| idx | attr | handler VA | cave VA | value |
+|---|---|---|---|---|
+| 22 | charge_full_design | 0xffffff800895dcd4 | 0xffffff8008cf8680 | 600000 |
+| 24 | charge_full | 0xffffff800895dce4 | 0xffffff8008cf8694 | 600000 |
+| 26 | charge_now | 0xffffff800895dcf4 | 0xffffff8008cf86a8 | capacity%*6000 (426000) |
+| 36 | energy_full_design | 0xffffff800895dd20 | 0xffffff8008cf86c0 | 22200000 |
+| 54 | time_to_empty_now | 0xffffff800895dd7c | 0xffffff8008cf86d4 | 18000 |
+| 84 | production_data_year | 0xffffff800895de8c | 0xffffff8008cf86e4 | 2020 |
+| 85 | production_data_weeks | 0xffffff800895de98 | 0xffffff8008cf86f4 | 10 |
+| 95 | state_of_health | 0xffffff800895df44 | 0xffffff8008cf8704 | 95 |
+| 96 | total_discharge | 0xffffff800895df64 | 0xffffff8008cf8714 | 1500000 |
+
+Cave code (16–20 B each, in zero padding at 0xffffff8008cf8680):
+`movz w0,#lo; [movk w0,#hi,lsl16]; str w0,[x19]; mov w0,wzr; b 0xffffff800895dfc4`.
+The charge_now cave is `bl 0xffffff8008cf8440` (boot_ocv VBAT→% helper);
+`mov w1,#6000; mul w0,w0,w1; str w0,[x19]; …`.
+Constants are the 10-divided values the SDK expects (charge_full=600000 →
+6000 mAh). Rebuild: `tools/build_batt.py` (reads boot_volt.bin).
+Verified after a fresh boot: `cat` reads back the constants, and a shell
+harness (`app_process`, see 6e) calling DLBatteryManager.getBatteryStatus()
+prints health=95, cap_remaining=426, cap_full=600, total_discharge=1500,
+time_to_empty=18000, temp_min/max=100/500, volt_min/max=3200/4300.
+
+## 6e. Datalogic Battery Manager app — blank window, two independent causes
+
+App: com.datalogic.battery v1.4.5, `/system/priv-app/DLBatteryManager`,
+activity `com.datalogic.battery/.activity.BatteryMainActivity`.
+
+Symptom (before boot_batt2): app starts, activity reaches RESUMED, but its
+window never draws — `dumpsys window windows`: mViewVisibility=0x4,
+mHaveFrame=false, mHasSurface=false (<NO_SURFACE>), mCurrentFocus=null;
+`dumpsys activity top` gets `Failure while dumping the activity:
+java.io.IOException: Timeout`; no FATAL/ANR in logcat; main thread state S
+(/proc/<pid>/task/<pid>/stat readable, stack/syscall/wchan not).
+logcat at launch: libdevice sysfs_read EIO on charge_full_design,
+get_battery_capacity/week/year — the no-gauge values.
+
+After boot_batt2 the sysfs values are sane but the app STILL blank. Root cause
+found without root — a smali harness run with app_process:
+
+* write `TestMain.smali` with `public static void main(String[])` calling
+  DLBatteryManager.getInstance() then one SDK method at a time, println markers
+  before/after; assemble with smali 2.5.2 (classpath: smali-2.5.2, util-2.5.2,
+  dexlib2-2.5.2, guava-27.1-android, jcommander-1.64, antlr-runtime-3.5.2);
+  `adb push T.dex /data/local/tmp/`;
+  `adb shell 'CLASSPATH=/data/local/tmp/T.dex app_process /data/local/tmp TestMain'`.
+* Result on a fresh boot: getInstance OK; getBatteryStatus() OK;
+  getCurrentChargingProfile() OK; getSupportedChargingProfiles() OK;
+  **getManufacturerInfo() never returns**.
+* `com.datalogic.server.BatteryManagerService.getBatteryManufacturerInfo()` is
+  declared `synchronized` (smali from the framework boot vdex; see below) and
+  its JNI native_get_manufacturer_info hangs → the monitor is held forever →
+  every later battery_manager binder call hangs (`service call battery_manager
+  4` prints nothing). system_server stays responsive for other services; only
+  a reboot clears it.
+* Native side (libdatalogic_servers.so, symbols intact; JNI registered
+  dynamically in register_android_server_BatteryManagerService — find the
+  JNINativeMethod array by the name-string pointer → native_get_manufacturer_info
+  at 0x98e8): calls battery_get_string_property (PLT 0x6450) 5× and 4 local
+  helpers calling battery_get_int_property (PLT 0x6480). Neither function has
+  loops (no backward branches) — the hang is inside this chain, cause unknown.
+* App flow that reaches it: onViewCreated → registerRealtimeBatteryDataListener
+  → registerReceiver(BATTERY_CHANGED) → the sticky broadcast is delivered on
+  the main thread → onRealtimeBatteryDataReceived → getCurrentLifetimeBatteryData
+  (getBatteryStatus ok) + getManufacturerData (getBatteryStatus ok,
+  getManufacturerInfo HANGS) → main thread blocked before first traversal,
+  window never drawn.
+
+Workaround (app-side smali patch): in `BatteryManagerLifeTimePolling`, replace
+`getManufacturerData()` with a constant:
+`new ManufacturerData(Integer 6000, Integer 0, "BTDL35", "BTDL35", "UNKNOWN",
+"Li-poly", Integer 10, Integer 3, Integer 2020)` — ctor
+`(Ljava/lang/Integer;Ljava/lang/Integer;Ljava/lang/String;Ljava/lang/String;
+Ljava/lang/String;Ljava/lang/String;Ljava/lang/Integer;Ljava/lang/Integer;
+Ljava/lang/Integer;)V` (fullCapacityDesign, modelId, modelName, productNumber,
+serialNumber, technology, productionWeek, productionMonth, productionYear).
+The JoyaTouchA6 manager has the same call but is not chosen for "MEMOR 10"
+(BatteryManagerFactory switch). `getManufacturerInfo` no longer called.
+
+Rebuild + sign the APK (plain JRE, no JDK):
+
+1. baksmali 2.5.2 → edit smali → smali 2.5.2 assemble → classes.dex;
+2. python zipfile repack: copy every original entry except `META-INF/` and
+   `classes.dex`, then write the new classes.dex (drops the old v1 signature);
+3. sign: `apksigner.jar` from
+   https://dl.google.com/android/repository/build-tools_r29.0.3-linux.zip
+   (`android-10/lib/apksigner.jar`, run with plain java):
+   `openssl genrsa -out k.pem 2048`; `openssl req -new -x509 -key k.pem -out
+   c.pem -days 3650 -subj "/CN=x"`; `openssl pkcs8 -topk8 -inform PEM -outform
+   DER -in k.pem -nocrypt -out k.pk8`;
+   `java -jar apksigner.jar sign --key k.pk8 --cert c.pem --out out.apk in.apk`;
+   `verify --verbose` → v1+v2+v3 true (for minSdk 28 APKs apksigner defaults to
+   v3 only; add `--min-sdk-version 23` to also get v1+v2);
+4. system image: debugfs walk-remove `/priv-app/DLBatteryManager/oat/` (stale
+   odex wins), rm the apk, write the signed apk, `sif … mode 0100644`,
+   `ea_set … security.selinux` = `u:object_r:system_file:s0\0`, then re-sign
+   verity and `mtk.py w system`.
+
+Two false trails while testing windows after such a flash: a `w system` flash
+often leaves the unit at `0e8d:20ff` (charging kernel) — a brief Power press
+boots it; and after every boot the keyguard is showing
+(`dumpsys window policy | grep showing=` → true, mCurrentFocus=StatusBar) and
+app windows stay invisible behind it — dismiss it
+(`input keyevent 82; wm dismiss-keyguard; input swipe 360 1000 360 300 200`)
+before judging. If `am start` answers "Activity class … does not exist" right
+after boot, PackageManager is still scanning — retry a few seconds later.
+
+Reading the framework SDK/server code without a JDK: debugfs-dump
+`/framework/boot-framework.vdex` (~21 MB) or
+`/framework/boot-datalogic-services-bootjar.vdex` (~187 KB, holds
+com.datalogic.server.BatteryManagerService) → `vdexExtractor -i x.vdex -o out`
+→ `x_classes.cdex` → push to the device (with `compact_dex_converter` as
+`/data/local/tmp/cdc`; that dir is wiped by a factory reset) → `./cdc x.cdex`
+→ `x.cdex.new` (dex 039) → pull → baksmali 2.5.2 (2.2.2 rejects dex 039).
+
+Verified after the patch + `boot_batt2` + keyguard dismissal: app focused;
+Realtime page 55% / Status Charging / Source USB / 3839 mV / Temp 0.0 °C /
+Current 0 mA; Lifetime: HEALTH GOOD, State of Health 95%, Total Discharge
+150.0 Ah, temp 10–50 °C, voltage 3200–4300 mV; Manufacturer: Model BTDL35,
+Technology Li-poly, Cell Capacity 6000 mAh, Product Number BTDL35, Serial
+UNKNOWN, Manufacture Date 03-2020.
+
+## 7. De-Googled AOSP system image
+
+See `docs/no-gapps-firmware.md` (Google apps removed / AOSP swaps, WebView
+dex recovery, Provision + SdkSetup after factory reset, /adb_keys, ro.debuggable=0,
+removed SureFox/SureLock/DXU/Scan2Deploy, launcher QSB patch).

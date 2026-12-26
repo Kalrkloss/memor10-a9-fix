@@ -150,6 +150,52 @@ bar (just left of the WiFi/battery icons), e.g. `3.95V 71%`:
   (after that it starts by itself on every boot; the enabled overlay permission
   persists).
 
+### Remaining dead battery attributes + the Battery Manager app (`boot_batt2.bin`)
+
+`boot_volt.bin` still leaves nine battery attributes unreadable (EIO) because their
+handlers call the missing gauge: `state_of_health`, `charge_full_design`,
+`charge_full`, `charge_now`, `time_to_empty_now`, `total_discharge`,
+`energy_full_design`, `production_data_year`, `production_data_weeks`.
+Datalogic's **Battery Manager** app (`com.datalogic.battery`; via `DLBatteryManager`
+→ the `battery_manager` service → `libdevicedl35.so`) reads exactly these, and its
+realtime page stays blank while they fail.
+
+`boot_batt2.bin` (built on top of `boot_volt.bin`) patches those nine handlers in
+`battery_get_property()`: the **first instruction of each handler body** is replaced
+with `b <cave>`; the cave stores a constant into `*val`, returns 0 and jumps to the
+shared epilogue. (Redirecting the dispatch-table entries at
+`0xffffff8008df5760` to the caves was tried first and has **no effect** — use the
+handler-body style `boot_kpat2/ocv/volt` already use.)
+
+| idx | attribute | handler VA | value |
+|---|---|---|---|
+| 22 | charge_full_design | 0xffffff800895dcd4 | 600000 |
+| 24 | charge_full | 0xffffff800895dce4 | 600000 |
+| 26 | charge_now | 0xffffff800895dcf4 | capacity % × 6000 (426000 at 71 %) |
+| 36 | energy_full_design | 0xffffff800895dd20 | 22200000 |
+| 54 | time_to_empty_now | 0xffffff800895dd7c | 18000 |
+| 84 | production_data_year | 0xffffff800895de8c | 2020 |
+| 85 | production_data_weeks | 0xffffff800895de98 | 10 |
+| 95 | state_of_health | 0xffffff800895df44 | 95 |
+| 96 | total_discharge | 0xffffff800895df64 | 1500000 |
+
+The caves (16–20 B each) sit in the zero padding at `0xffffff8008cf8680`; the
+`charge_now` cave reuses the boot_ocv VBAT→% helper. Rebuild with
+`tools/build_batt.py` (reads `boot_volt.bin`, writes `boot_batt2.bin`).
+
+After flashing, those sysfs attrs read back the constants and
+`DLBatteryManager.getBatteryStatus()` returns health 95, cap 426/600,
+temp 100/500, volt 3200/4300.
+
+The app then exposed a **second, unrelated freeze**: `DLBatteryManager.getManufacturerInfo()`
+never returns — the `synchronized` `BatteryManagerService.getBatteryManufacturerInfo()`
+in system_server hangs in its JNI `native_get_manufacturer_info` and holds the
+monitor, so every later `battery_manager` call blocks as well (only a reboot clears
+it). Worked around on the app side: `BatteryManagerLifeTimePolling.getManufacturerData()`
+is replaced with a constant `ManufacturerData` (never calls `getManufacturerInfo`),
+the APK rebuilt/re-signed and its `oat/` removed → the Battery Manager UI works
+(Realtime / Lifetime / Manufacturer pages). Details: `docs/technical-notes.md` §6d–6e.
+
 ### What still needs a battery
 
 `VBUS`-only boot (no cell connected) is impossible by design: the preloader
@@ -203,15 +249,20 @@ LICENSE                    MIT
 boot_kpat2.bin             patched A9 boot image (kernel capacity -> 100)
 boot_ocv.bin               variant: capacity from PMIC VBAT via OCV table
 boot_volt.bin              variant: boot_ocv + batt_vol (real voltage, uV) for Android
+boot_batt2.bin             variant: boot_volt + spoof of the 9 remaining dead battery attrs
+                           (fixes Datalogic Battery Manager data)
 tools/kernel_patch_build.py  rebuild boot_kpat2.bin from an unpatched A9 boot.img
 tools/build_ocv.py         rebuild boot_ocv.bin (helper in .text cave; keystone)
 tools/build_volt.py        rebuild boot_volt.bin (adds batt_vol handler patch)
+tools/build_batt.py        rebuild boot_batt2.bin from boot_volt.bin
 voltbar/                   overlay app showing voltage in the status bar (src + build.sh + apk)
 tools/batinfo.py           print Android boot.img header/layout
 tools/kdis.py              annotate AArch64 kernel disassembly (capstone)
 tools/lk_string_xrefs.py   find string xrefs in raw LK (Thumb-2)
 tools/fdt_dump.py          inspect DTB
 docs/technical-notes.md    full technical/RE notes
+docs/no-gapps-firmware.md  de-Googled AOSP system image notes (GApps removed, AOSP swaps,
+                           Provision/SdkSetup, WebView, removed Datalogic kiosk apps, etc.)
 ```
 
 ## License
