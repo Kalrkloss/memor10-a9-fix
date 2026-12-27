@@ -819,3 +819,21 @@ dev->[0xa0] -> info -> [info] -> chg_dev -> [+0xe0] panicked the kernel (reboot
 loop); even printing dev and [dev+0xa0] crashed, so the layout assumption is wrong.
 Needs a proper struct RE or the global pointer used by the working 0x8583288 path.
 Current boot image: boot_fgp7 (display shows the old approximate I/S/B values).
+
+## 9c. RESOLVED: real currents via mt6370_get_adc (boot_fgp23)
+
+Pointer chain from the sysfs show's `dev` (x0):
+  info     = dev[0xa0]         ; mtk_charger info struct
+  chg_dev  = info[0x28]        ; charger_device*
+  chg_data = chg_dev[0xe0]     ; mt6370 private data
+  mt6370_get_adc(chg_data, chan, &val) @0xffffff800858a59c -> uA/uV (val int32)
+  chan: 1=VBUS 3=VSYS 4=VBAT 8=IBUS 9=IBAT ; divide by 1000 -> mA/mV
+
+Two 88-byte caves (boot_fgp23): pe20 -> chan 8, pe30 -> chan 9, print "%d\n" mA.
+Measured: PC USB I=400 (meter 470), powerbank I=1750 (meter ~1960): tracks, ~10-15%
+below the meter (same numbers as the kernel's own dump: "IBUS = 400 mA").
+IBAT: 0..250 mA while charging, follows input. VoltBar 1.6: I=pe20, B=pe30, S=I-B (mA).
+
+Pitfall learned the hard way (boot_fgp10..14 crash-loop): a cave that calls a function
+MUST save x30 (LR) - after `bl` the LR points inside the cave and `ret` loops forever.
+Use: stp x20,x19,[sp,#-0x20]! ; stp x29,x30,[sp,#0x10] ... ldp x29,x30 ... ldp ... ret

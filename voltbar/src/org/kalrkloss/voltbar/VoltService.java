@@ -70,18 +70,10 @@ public class VoltService extends Service {
 
     private void render() {
         String v = String.format("%d.%02dV", lastMv / 1000, (lastMv % 1000) / 10);
-        String raw = readStr(P_IBUS);
-        if (raw != null && raw.indexOf('\n') >= 0) {
-            String s = v + " " + raw.replace('\n', ' ').trim();
-            android.util.Log.i("VoltBar", "S " + s);
-            if (tv != null) tv.setText(s);
-            try { postNotif(lastPct >= 0 ? s + " " + lastPct + "%" : s); } catch (Exception e) {}
-            return;
-        }
         int ibus = readInt(P_IBUS);
         int ibat = readInt(P_IBAT);
-        int iMa = ibus >= 0 ? ibus * 574 / 1000 : -1;
-        int bMa = ibat >= 0 ? ibat * 8 : -1;
+        int iMa = ibus >= 0 ? ibus : -1;
+        int bMa = ibat >= 0 ? ibat : -1;
         String cur = "";
         if (iMa >= 0 && bMa >= 0) {
             boolean charging = (lastStatus == 2 || lastStatus == 5);
