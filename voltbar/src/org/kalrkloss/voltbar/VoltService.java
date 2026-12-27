@@ -11,27 +11,74 @@ import android.content.IntentFilter;
 import android.graphics.Color;
 import android.graphics.PixelFormat;
 import android.graphics.Typeface;
+import android.os.Handler;
 import android.os.IBinder;
 import android.view.Gravity;
 import android.view.WindowManager;
 import android.widget.TextView;
 
+import java.io.FileInputStream;
+
 public class VoltService extends Service {
     private static final String CH = "voltbar";
+    private static final String P_IBUS = "/sys/devices/platform/charger/pe20";
+    private static final String P_IBAT = "/sys/devices/platform/charger/pe30";
+
     private WindowManager wm;
     private TextView tv;
-    private NotificationManager nm;
     private int channelCreated = 0;
+    private int lastMv = 0, lastPct = -1, lastStatus = 0;
+
+    private final Handler handler = new Handler();
+    private final Runnable tick = new Runnable() {
+        @Override public void run() {
+            render();
+            handler.postDelayed(this, 2000);
+        }
+    };
+
+    private static int readInt(String p) {
+        FileInputStream in = null;
+        try {
+            in = new FileInputStream(p);
+            byte[] b = new byte[32];
+            int n = in.read(b);
+            if (n <= 0) return -1;
+            String s = new String(b, 0, n).trim();
+            return Integer.parseInt(s);
+        } catch (Exception e) {
+            return -1;
+        } finally {
+            if (in != null) try { in.close(); } catch (Exception e) {}
+        }
+    }
+
+    private void render() {
+        String v = String.format("%d.%02dV", lastMv / 1000, (lastMv % 1000) / 10);
+        int ibus = readInt(P_IBUS);
+        int ibat = readInt(P_IBAT);
+        int iMa = ibus >= 0 ? ibus / 2 : -1;
+        int bMa = ibat >= 0 ? ibat * 8 : -1;
+        String cur = "";
+        if (iMa >= 0 && bMa >= 0) {
+            boolean charging = (lastStatus == 2 || lastStatus == 5);
+            int sys = charging ? iMa - bMa : bMa;
+            if (sys < 0) sys = 0;
+            cur = String.format(" I%d S%d B%s%d", iMa, sys, charging ? "+" : "-", bMa);
+        }
+        String s = v + cur;
+        if (tv != null) tv.setText(s);
+        try { postNotif(lastPct >= 0 ? s + " " + lastPct + "%" : s); } catch (Exception e) {}
+    }
 
     private final BroadcastReceiver br = new BroadcastReceiver() {
         @Override public void onReceive(Context c, Intent i) {
-            int mv = i.getIntExtra("voltage", 0);
+            lastMv = i.getIntExtra("voltage", 0);
             int lvl = i.getIntExtra("level", -1);
             int scale = i.getIntExtra("scale", 100);
-            int pct = (scale > 0 && lvl >= 0) ? lvl * 100 / scale : -1;
-            String s = String.format("%d.%02dV", mv / 1000, (mv % 1000) / 10);
-            if (tv != null) tv.setText(s);
-            try { postNotif(pct >= 0 ? s + " " + pct + "%" : s); } catch (Exception e) {}
+            lastPct = (scale > 0 && lvl >= 0) ? lvl * 100 / scale : -1;
+            lastStatus = i.getIntExtra("status", 0);
+            render();
         }
     };
 
@@ -78,6 +125,7 @@ public class VoltService extends Service {
         registerReceiver(br, f);
         postNotif("starting");
         try { startForeground(1, buildNotif("starting")); } catch (Exception e) {}
+        handler.postDelayed(tick, 1000);
     }
 
     private Notification buildNotif(String s) {
@@ -97,6 +145,7 @@ public class VoltService extends Service {
     }
 
     @Override public void onDestroy() {
+        handler.removeCallbacks(tick);
         try { unregisterReceiver(br); } catch (Exception e) {}
         try { if (wm != null && tv != null) wm.removeView(tv); } catch (Exception e) {}
         super.onDestroy();

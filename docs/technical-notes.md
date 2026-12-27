@@ -758,3 +758,32 @@ Notes / traps:
   full register dump at fault (0x4A=0xE0, 0xD0=0xA0 PWR_RDY+CHG_AICR,
   0xD1/0xD3=0, 0xD4=0x10, 0xD8=0x08; VSYS 3660, VBAT 3725, IBAT 0, IBUS 400,
   VBUS 4850).
+
+## 9. Current readout: IBUS/IBAT via repurposed charger attrs (boot_fgp7 + ng33)
+
+The MT6370 ADC is reachable in-kernel through 0xffffff8008583288 (channel enum:
+1=VBUS_DIV5, 8=IBUS, 9=IBAT); get_vbus() calls it with channel 1.
+`build_boot_fgp7.py` replaces the show() entry of two `/sys/devices/platform/charger`
+attrs with a cave that calls that helper and sprintf("%d\n", val) into buf:
+pe20 -> channel 8 (IBUS), pe30 -> channel 9 (IBAT).
+Cave gotcha: `mov x0, x19` clobbers w0 (same register) — set w2=w0 BEFORE loading x0.
+
+Observed (charging, VBAT 3.95 V, USB meter 470 mA): pe20=819-820, pe30=32.
+Approximate scales used by VoltBar 1.2: IBUS = pe20/2 mA (~410), IBAT = pe30*8 mA (~256),
+system draw = IBUS - IBAT (~154). (Scale is inferred from the obfuscated kernel formula
+raw*1800/32768 (chan 8) and raw (chan 9); USB meter reads ~15% higher.)
+
+SELinux: genfscon sysfs /devices/platform/charger -> sysfs_batteryinfo
++ allow untrusted_app_28_0 / untrusted_app_27_28_0 sysfs_batteryinfo (dir+file read).
+
+**Critical policy-loading trap**: init loads /vendor/etc/selinux/precompiled_sepolicy
+whenever /system/etc/selinux/plat_and_mapping_sepolicy.cil.sha256 equals
+/vendor/etc/selinux/precompiled_sepolicy.plat_and_mapping.sha256 — editing
+plat_sepolicy.cil alone has NO effect. Force a recompile by corrupting the system-side
+sha file (ng33: zeros). Also: rewrite files via debugfs rm+write + e2fsck -fy
+(without e2fsck the fs can report "Structure needs cleaning" on that inode after boot).
+
+VoltBar 1.2 (source in voltbar/, package org.kalrkloss.voltbar2): reads pe20/pe30 every
+2 s and shows "3.96V I407 S151 B+256" (I=input, S=system draw, B+/- = battery in/out).
+It had to ship as a new package (org.kalrkloss.voltbar2) because the original 1.1
+signing key (cert 2b227c60…) was lost; the old preinstalled app is pm-disabled.
