@@ -79,12 +79,12 @@ public class VoltService extends Service {
             boolean charging = (lastStatus == 2 || lastStatus == 5);
             int sys = charging ? iMa - bMa : bMa;
             if (sys < 0) sys = 0;
-            cur = String.format(" I%d S%d B%s%d", iMa, sys, charging ? "+" : "-", bMa);
+            cur = String.format(" I%dmA S%dmA B%s%dmA", iMa, sys, charging ? "+" : "-", bMa);
         }
         String s = v + cur;
         android.util.Log.i("VoltBar", "C " + s);
         if (tv != null) tv.setText(s);
-        try { postNotif(lastPct >= 0 ? s + " " + lastPct + "%" : s); } catch (Exception e) {}
+        try { postNotif(s); } catch (Exception e) {}
     }
 
     private final BroadcastReceiver br = new BroadcastReceiver() {
@@ -111,7 +111,7 @@ public class VoltService extends Service {
             b = new Notification.Builder(this);
         }
         Notification n = b.setSmallIcon(android.R.drawable.stat_sys_upload)
-                .setContentTitle("Battery " + s).setOngoing(true).build();
+                .setContentTitle("Battery" + (lastPct >= 0 ? " " + lastPct + "%" : "")).setContentText(s).setOngoing(true).build();
         m.notify(1, n);
     }
 
@@ -136,7 +136,7 @@ public class VoltService extends Service {
         p.gravity = Gravity.TOP | Gravity.END;
         p.x = 200;
         p.y = 14;
-        try { wm.addView(tv, p); } catch (Exception e) { e.printStackTrace(); }
+        // overlay disabled: notification-only mode
         IntentFilter f = new IntentFilter(Intent.ACTION_BATTERY_CHANGED);
         registerReceiver(br, f);
         postNotif("starting");
@@ -157,7 +157,7 @@ public class VoltService extends Service {
             b = new Notification.Builder(this);
         }
         return b.setSmallIcon(android.R.drawable.stat_sys_upload)
-                .setContentTitle("Battery " + s).setOngoing(true).build();
+                .setContentTitle("Battery" + (lastPct >= 0 ? " " + lastPct + "%" : "")).setContentText(s).setOngoing(true).build();
     }
 
     @Override public void onDestroy() {
