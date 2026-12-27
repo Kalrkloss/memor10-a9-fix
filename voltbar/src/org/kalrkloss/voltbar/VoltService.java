@@ -74,12 +74,12 @@ public class VoltService extends Service {
         int ibat = readInt(P_IBAT);
         int iMa = ibus >= 0 ? ibus : -1;
         int bMa = ibat >= 0 ? ibat : -1;
-        String cur = "";
-        if (iMa >= 0 && bMa >= 0) {
-            boolean charging = (lastStatus == 2 || lastStatus == 5);
-            int sys = charging ? iMa - bMa : bMa;
+        String cur = " \u2014";
+        boolean charging = (lastStatus == 2 || lastStatus == 5);
+        if (charging && iMa >= 0 && bMa >= 0) {
+            int sys = iMa - bMa;
             if (sys < 0) sys = 0;
-            cur = String.format(" I%dmA S%dmA B%s%dmA", iMa, sys, charging ? "+" : "-", bMa);
+            cur = String.format(" I%dmA S%dmA B+%dmA", iMa, sys, bMa);
         }
         String s = v + cur;
         android.util.Log.i("VoltBar", "C " + s);
