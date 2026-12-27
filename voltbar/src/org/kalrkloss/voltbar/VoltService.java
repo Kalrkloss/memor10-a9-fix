@@ -28,6 +28,11 @@ public class VoltService extends Service {
     private TextView tv;
     private int channelCreated = 0;
     private int lastMv = 0, lastPct = -1, lastStatus = 0;
+    private static final int V_MIN = 3400, V_MAX = 4200, V_STEP = 10;
+    private static final int NB = (V_MAX - V_MIN) / V_STEP + 1;
+    private final long[] curve = new long[NB];
+    private long totalMs = 0, lastTs = 0;
+    private int lastLearnPct = -1;
 
     private final Handler handler = new Handler();
     private final Runnable tick = new Runnable() {
@@ -36,6 +41,50 @@ public class VoltService extends Service {
             handler.postDelayed(this, 2000);
         }
     };
+
+    private void loadCurve() {
+        android.content.SharedPreferences sp = getSharedPreferences("vbcurve", MODE_PRIVATE);
+        totalMs = sp.getLong("total", 0);
+        String[] parts = sp.getString("curve", "").split(",");
+        for (int i = 0; i < NB && i < parts.length; i++) {
+            try { curve[i] = Long.parseLong(parts[i]); } catch (Exception e) {}
+        }
+    }
+
+    private void saveCurve() {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < NB; i++) { if (i > 0) sb.append(','); sb.append(curve[i]); }
+        getSharedPreferences("vbcurve", MODE_PRIVATE).edit()
+                .putLong("total", totalMs).putString("curve", sb.toString()).apply();
+    }
+
+    private void learn() {
+        long now = System.currentTimeMillis();
+        if (lastTs == 0) { lastTs = now; return; }
+        long dt = now - lastTs;
+        lastTs = now;
+        if (dt <= 0 || dt > 30000) return;
+        if (lastStatus == 2 || lastStatus == 5) return;        // only while discharging
+        if (lastMv < V_MIN || lastMv > V_MAX) return;
+        int idx = (lastMv - V_MIN) / V_STEP;
+        if (idx < 0) idx = 0;
+        if (idx >= NB) idx = NB - 1;
+        curve[idx] += dt;
+        totalMs += dt;
+        if (totalMs / 60000 != (totalMs - dt) / 60000) saveCurve();
+    }
+
+    private int learnedSoc() {
+        if (totalMs < 20 * 60000L) return -1;                   // need >= 20 min of data
+        if (lastMv <= V_MIN) return 0;
+        if (lastMv >= V_MAX) return 100;
+        int idx = (lastMv - V_MIN) / V_STEP;
+        long above = 0;
+        for (int i = idx; i < NB; i++) above += curve[i];
+        return (int) (above * 100 / totalMs);
+    }
+
+    private int effPct() { return lastLearnPct >= 0 ? lastLearnPct : lastPct; }
 
     private static int readInt(String p) {
         FileInputStream in = null;
@@ -69,6 +118,8 @@ public class VoltService extends Service {
     }
 
     private void render() {
+        learn();
+        lastLearnPct = learnedSoc();
         String v = String.format("%d.%02dV", lastMv / 1000, (lastMv % 1000) / 10);
         int ibus = readInt(P_IBUS);
         int ibat = readInt(P_IBAT);
@@ -111,12 +162,13 @@ public class VoltService extends Service {
             b = new Notification.Builder(this);
         }
         Notification n = b.setSmallIcon(android.R.drawable.stat_sys_upload)
-                .setContentTitle("Battery" + (lastPct >= 0 ? " " + lastPct + "%" : "")).setContentText(s).setOngoing(true).build();
+                .setContentTitle("Battery" + (effPct() >= 0 ? " " + effPct() + "%" : "")).setContentText(s).setOngoing(true).build();
         m.notify(1, n);
     }
 
     @Override public void onCreate() {
         super.onCreate();
+        loadCurve();
         wm = (WindowManager) getSystemService(WINDOW_SERVICE);
         tv = new TextView(this);
         tv.setTextSize(11);
@@ -157,10 +209,11 @@ public class VoltService extends Service {
             b = new Notification.Builder(this);
         }
         return b.setSmallIcon(android.R.drawable.stat_sys_upload)
-                .setContentTitle("Battery" + (lastPct >= 0 ? " " + lastPct + "%" : "")).setContentText(s).setOngoing(true).build();
+                .setContentTitle("Battery" + (effPct() >= 0 ? " " + effPct() + "%" : "")).setContentText(s).setOngoing(true).build();
     }
 
     @Override public void onDestroy() {
+        saveCurve();
         handler.removeCallbacks(tick);
         try { unregisterReceiver(br); } catch (Exception e) {}
         try { if (wm != null && tv != null) wm.removeView(tv); } catch (Exception e) {}
