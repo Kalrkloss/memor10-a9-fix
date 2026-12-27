@@ -241,6 +241,26 @@ be brought to the same A9 state (this is what was done to the later units):
 boot chain, seccfg, LK battery strings and the kernel capacity path were
 analysed, plus the mtkclient/BROM quirks).
 
+## Charging with no battery gauge (boot_charge.bin / boot_charge_cv42.bin)
+
+A pack with no bq27542 fuel gauge (e.g. 18650 + plain BMS) hits three extra
+gates after the battery-temp spoof (§6b) already fixed the battery percentage:
+
+1. `fg_27542_get_lifetime` never returns on the missing gauge's I2C NACKs and
+   blocks `charger_thread` (the charging state machine never runs).
+2. Datalogic's "DLCP battery authority" check (battery_legal=0) makes the
+   MT6370 driver pick the disable path — CHG_EN stays 0.
+3. The MT6370 TS pin (battery NTC) floats without a thermistor →
+   CHG_STATUS=fault, IBAT=0.
+
+`boot_charge.bin` patches 1 and 2 in the kernel (see docs/technical-notes.md §8
+and tools/build_chargefix.py). For 3, fit a 10 kΩ resistor from the battery
+connector NTC (TS) pin to GND (datasheet alternative: 50 kΩ TS→CHG_VDDP +
+50 kΩ TS→GND). `boot_charge_cv42.bin` is the same image plus the DT
+`battery_cv` lowered 4.35 V → 4.2 V for a standard 4.2 V Li-ion cell.
+Verified: CHG_STATUS=progress, IBAT≈268 mA, VBAT rising; off-mode charging
+screen shows a percentage instead of "Error! Please plug out charger!".
+
 ## Repo contents
 
 ```
@@ -251,10 +271,14 @@ boot_ocv.bin               variant: capacity from PMIC VBAT via OCV table
 boot_volt.bin              variant: boot_ocv + batt_vol (real voltage, uV) for Android
 boot_batt2.bin             variant: boot_volt + spoof of the 9 remaining dead battery attrs
                            (fixes Datalogic Battery Manager data)
+boot_charge.bin            variant: boot_batt2 + charging fix (fg_27542 lifetime stub,
+                           DLCP battery-authority bypass) — for gauge-less packs
+boot_charge_cv42.bin       boot_charge + DT battery_cv 4.35V -> 4.2V (4.2V cell)
 tools/kernel_patch_build.py  rebuild boot_kpat2.bin from an unpatched A9 boot.img
 tools/build_ocv.py         rebuild boot_ocv.bin (helper in .text cave; keystone)
 tools/build_volt.py        rebuild boot_volt.bin (adds batt_vol handler patch)
 tools/build_batt.py        rebuild boot_batt2.bin from boot_volt.bin
+tools/build_chargefix.py   rebuild boot_charge.bin from boot_batt2.bin
 voltbar/                   overlay app showing voltage in the status bar (src + build.sh + apk)
 tools/batinfo.py           print Android boot.img header/layout
 tools/kdis.py              annotate AArch64 kernel disassembly (capstone)

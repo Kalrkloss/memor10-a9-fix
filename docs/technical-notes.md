@@ -86,7 +86,8 @@ Measure how long each PID stays enumerated (dmesg timestamps):
 - Conclusion: the bq27542 SHA-1 `doAuth` gates **charging** (DLCP), not booting. Preloader and LK
   never talk to the gauge; the kernel tolerates its absence. To boot a unit with no gauge, satisfy
   the PMIC battery/charger checks (any real cell at VBAT ~3.8–4.0 V is enough; the 10 k NTC
-  resistor that was fitted initially turned out NOT to be required — tested on this fleet) and expect charging off +
+  resistor is NOT needed to boot — but it IS needed for charging: without it the MT6370 reports
+  CHG_STATUS=fault and never pushes current, see §8) and expect charging off +
   `bat_auth fail` logs; low-soc shutdown paths (`soc zero shutdown`, `SHUTDOWN_GAUGE0_VOLTAGE`,
   `low bat shutdown`) still need a believable battery voltage. LK's own boot battery gate reads
   VBAT through the PMIC auxadc (`mt65xx_bat_init`, strings `[mt65xx_bat_init] check VBAT=%d mV
@@ -703,3 +704,57 @@ UNKNOWN, Manufacture Date 03-2020.
 See `docs/no-gapps-firmware.md` (Google apps removed / AOSP swaps, WebView
 dex recovery, Provision + SdkSetup after factory reset, /adb_keys, ro.debuggable=0,
 removed SureFox/SureLock/DXU/Scan2Deploy, launcher QSB patch).
+
+## 8. Charging without the bq27542 — the remaining blocks and the final fix
+
+After the battery-temp spoof (§6b, Battery_Temperature=25 via init) three more
+gates sat between "status: Charging" and actual current into a gauge-less
+18650+BMS pack (unit4). Kernel base 0xffffff8008080000, kernel blob at boot
+offset 0x800.
+
+1. `charger_thread` stuck forever in `fg_27542_get_lifetime` (VA …0850dff0):
+   i2c_transfer retry loop (msleep(5)+retry) never returns when the gauge NACKs
+   (ret -121) — `charger_check_status` never ran (no `charger_check_status tmp:`
+   lines). Fix: patch the entry to `mov w0,#-5; ret` → boot_fgp.bin. The state
+   machine then runs every 10 s (charging:1 can_charging:1).
+2. Datalogic `DLCP battery authority fail, mt6370_enable_charging :%d`: reads
+   the auth global at 0xffffff8009e348a4 (also shown by the 0444 sysfs
+   `battery_legal`); when 0 the driver picks the disable path (CHG_EN=0).
+   Fix: replace all 9 `ldr wN,[xN,#0x8a4]` (imm12 0x229) with `mov wN,#1`:
+   0x858c564, 0x858c66c, 0x858c788, 0x858e8a8, 0x89789dc, 0x8ba4768,
+   0x8ba47c4, 0x8ba49f8, 0x8ba4a54 (plus the show fg at 0x896369c) → boot_fgp3.bin.
+   After that: no authority fail, CHG_EN=1, DLCP PID runs (sets 500 mA) — but
+   CHG_STATUS=fault (CHG_STAT 0x4A bits[7:6]=11) and IBAT=0 mA.
+3. CHG_STATUS=fault was NOT the 12 h safety timer: replug VBUS, toggle
+   CHG_EN (write `"0 1"` then `"0 0"` to /proc/mtk_battery_cmd/current_cmd)
+   and TMR_EN (en_safety_timer 0/1) all executed and changed nothing.
+   Real cause: MT6370 TS pin (battery NTC) floating — the 18650+BMS pack has no
+   NTC. 10 kΩ resistor from the battery connector NTC pin to GND fixes it:
+   CHG_STATUS=progress, IBAT≈268 mA, VBAT 3745→3815 mV in 2 min, and the
+   off-mode screen shows a percentage instead of "Error! Please plug out
+   charger!" (that screen appears while powered off with a charger fault).
+
+Final clean pair: boot_fgp3.bin + system_ng30.bin. `system_ng30` = system_ng26
+(clean) + two CIL lines ((allow init sysfs_batteryinfo (file (write open))) +
+dir; genfscon sysfs /devices/platform/charger/sw_jeita → sysfs_power) + a
+minimal diag.rc writing Battery_Temperature 25 and sw_jeita 0 at boot and
+boot_completed. Charging verified on this pair; `current_now` stays 0 (gauge
+property) — judge by charger register dump (CHG_STATUS progress / IBAT) or
+VBAT rise.
+
+Notes / traps:
+- init `write` takes exactly 2 args: `write /path 0 0` is a parse error →
+  init panic → bootloop. Quote: `write /path "0 0"`.
+- init writes to /proc/mtk_battery_cmd/* were silently denied until
+  `(allow init proc_battery_cmd (dir (search open read getattr ioctl lock)))`
+  and `(allow init proc_battery_cmd (file (read write open getattr ioctl lock
+  map append)))` were added to plat_sepolicy.cil (vendor labels the dir
+  proc_battery_cmd, only em_svr allowed). genfscon on the file alone is not
+  enough because dir search fails first. Shell readback of current_cmd ("0 1"
+  / "0 0") confirmed the writes.
+- Kernel log without dmesg: ro.logd.kernel=true → `adb logcat -b kernel`.
+  Dynamic debug: `(allow init debugfs …)` in CIL + init writes
+  `func mt6370_dump_register +p` to /sys/kernel/debug/dynamic_debug/control →
+  full register dump at fault (0x4A=0xE0, 0xD0=0xA0 PWR_RDY+CHG_AICR,
+  0xD1/0xD3=0, 0xD4=0x10, 0xD8=0x08; VSYS 3660, VBAT 3725, IBAT 0, IBUS 400,
+  VBUS 4850).
