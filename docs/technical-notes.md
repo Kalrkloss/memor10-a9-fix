@@ -800,3 +800,22 @@ runs from /data/app for now (installed via pm install -r .../VoltBar.apk). A cle
 apparent "system reverts to ng30", ext4 "Structure needs cleaning" and partial system
 writes (missing libc.so). Always kill old flash loops before starting a new one and
 check `ps -eo pid,cmd | grep mtk.py` first.
+
+## 9b. The proper ADC getter (found, still unusable): 0xffffff800858a59c
+
+The kernel's own register dump (mt6370_dump_register @0xffffff800858e0b0) does:
+  x19 = chg_data = *(charger_device + 0xe0)
+  mt6370_get_adc(chg_data, chan, &out) @ 0xffffff800858a59c -> µA/µV
+  chan: 3=VSYS 4=VBAT 9=IBAT 8=IBUS 1=VBUS; dump divides by 1000 -> mV/mA.
+That is the path that printed "IBUS = 400 mA / IBAT = 268 mA" in the dbg22 dump.
+
+The earlier path (0xffffff8008583288(chan), used for pe20/pe30 in boot_fgp6/7)
+is a different wrapper with unrelated scaling (~772 at 470 mA, 32 for IBAT);
+proved not to track current: with a powerbank at 1.96 A the values were the same
+as at 470 mA (only VBUS/VBAT channels move correctly).
+
+To call 0x858a59c you need chg_data. Attempts (boot_fgp9/10/11) to derive it via
+dev->[0xa0] -> info -> [info] -> chg_dev -> [+0xe0] panicked the kernel (reboot
+loop); even printing dev and [dev+0xa0] crashed, so the layout assumption is wrong.
+Needs a proper struct RE or the global pointer used by the working 0x8583288 path.
+Current boot image: boot_fgp7 (display shows the old approximate I/S/B values).

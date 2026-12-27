@@ -53,8 +53,31 @@ public class VoltService extends Service {
         }
     }
 
+    private static String readStr(String p) {
+        FileInputStream in = null;
+        try {
+            in = new FileInputStream(p);
+            byte[] b = new byte[256];
+            int n = in.read(b);
+            if (n <= 0) return null;
+            return new String(b, 0, n).trim();
+        } catch (Exception e) {
+            return null;
+        } finally {
+            if (in != null) try { in.close(); } catch (Exception e) {}
+        }
+    }
+
     private void render() {
         String v = String.format("%d.%02dV", lastMv / 1000, (lastMv % 1000) / 10);
+        String raw = readStr(P_IBUS);
+        if (raw != null && raw.indexOf('\n') >= 0) {
+            String s = v + " " + raw.replace('\n', ' ').trim();
+            android.util.Log.i("VoltBar", "S " + s);
+            if (tv != null) tv.setText(s);
+            try { postNotif(lastPct >= 0 ? s + " " + lastPct + "%" : s); } catch (Exception e) {}
+            return;
+        }
         int ibus = readInt(P_IBUS);
         int ibat = readInt(P_IBAT);
         int iMa = ibus >= 0 ? ibus * 574 / 1000 : -1;
@@ -67,6 +90,7 @@ public class VoltService extends Service {
             cur = String.format(" I%d S%d B%s%d", iMa, sys, charging ? "+" : "-", bMa);
         }
         String s = v + cur;
+        android.util.Log.i("VoltBar", "C " + s);
         if (tv != null) tv.setText(s);
         try { postNotif(lastPct >= 0 ? s + " " + lastPct + "%" : s); } catch (Exception e) {}
     }
