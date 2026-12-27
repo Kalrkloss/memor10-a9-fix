@@ -769,9 +769,10 @@ pe20 -> channel 8 (IBUS), pe30 -> channel 9 (IBAT).
 Cave gotcha: `mov x0, x19` clobbers w0 (same register) — set w2=w0 BEFORE loading x0.
 
 Observed (charging, VBAT 3.95 V, USB meter 470 mA): pe20=819-820, pe30=32.
-Approximate scales used by VoltBar 1.2: IBUS = pe20/2 mA (~410), IBAT = pe30*8 mA (~256),
-system draw = IBUS - IBAT (~154). (Scale is inferred from the obfuscated kernel formula
-raw*1800/32768 (chan 8) and raw (chan 9); USB meter reads ~15% higher.)
+VoltBar 1.2 used pe20/2 (~410); v1.3 calibrates to the USB meter:
+IBUS = pe20*574/1000 mA (~470 at pe20=819), IBAT = pe30*8 mA (~256),
+system draw = IBUS - IBAT. (Scale still approximate, from the obfuscated kernel
+formula raw*1800/32768 (chan 8) and raw (chan 9).)
 
 SELinux: genfscon sysfs /devices/platform/charger -> sysfs_batteryinfo
 + allow untrusted_app_28_0 / untrusted_app_27_28_0 sysfs_batteryinfo (dir+file read).
@@ -783,7 +784,19 @@ plat_sepolicy.cil alone has NO effect. Force a recompile by corrupting the syste
 sha file (ng33: zeros). Also: rewrite files via debugfs rm+write + e2fsck -fy
 (without e2fsck the fs can report "Structure needs cleaning" on that inode after boot).
 
-VoltBar 1.2 (source in voltbar/, package org.kalrkloss.voltbar2): reads pe20/pe30 every
-2 s and shows "3.96V I407 S151 B+256" (I=input, S=system draw, B+/- = battery in/out).
+VoltBar 1.3 (source in voltbar/, package org.kalrkloss.voltbar2): reads pe20/pe30 every
+2 s and shows "3.99V I454 S198 B+256" (I=input, S=system draw, B+/- = battery in/out).
 It had to ship as a new package (org.kalrkloss.voltbar2) because the original 1.1
 signing key (cert 2b227c60…) was lost; the old preinstalled app is pm-disabled.
+
+ng34 = ng33 with /app/VoltBar/VoltBar.apk replaced by the v1.3 build (baked in).
+Gotcha: after flashing, PMS kept a stale record mapping /system/app/VoltBar to the old
+package (org.kalrkloss.voltbar 1.1) and never registered the baked package, so v1.3
+runs from /data/app for now (installed via pm install -r .../VoltBar.apk). A clean
+/data (factory reset) should pick the baked package up.
+
+**Flash race trap**: an old background flash loop (rollback to ng30) kept running for
+1.5 h and re-flashed every time the device entered preloader mode — it caused the
+apparent "system reverts to ng30", ext4 "Structure needs cleaning" and partial system
+writes (missing libc.so). Always kill old flash loops before starting a new one and
+check `ps -eo pid,cmd | grep mtk.py` first.

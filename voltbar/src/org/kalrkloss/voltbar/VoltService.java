@@ -57,7 +57,7 @@ public class VoltService extends Service {
         String v = String.format("%d.%02dV", lastMv / 1000, (lastMv % 1000) / 10);
         int ibus = readInt(P_IBUS);
         int ibat = readInt(P_IBAT);
-        int iMa = ibus >= 0 ? ibus / 2 : -1;
+        int iMa = ibus >= 0 ? ibus * 574 / 1000 : -1;
         int bMa = ibat >= 0 ? ibat * 8 : -1;
         String cur = "";
         if (iMa >= 0 && bMa >= 0) {
